@@ -1,0 +1,188 @@
+metadata:
+  name: video-speed
+  version: "1.0.0"
+  description: "Speed up or slow down a video with optional pitch preservation on the audio track. Handles 0.25× slow-mo all the way up to 4× fast playback, breaking the audio into an atempo chain so the pitch stays natural."
+  author: Agentino
+  tags:
+    - video
+    - speed
+    - slow-motion
+    - time-warp
+    - ffmpeg
+    - marketplace
+  license: MIT
+  homepage: https://github.com/agentino/agentino
+
+spec:
+  input:
+    - name: video_path
+      type: string
+      description: "Absolute path to the source video."
+      required: true
+    - name: speed_factor
+      type: number
+      description: "Playback speed multiplier. 1.0 = original, 0.5 = half speed (slow-mo), 2.0 = double speed, 4.0 = 4× fast. Range: [0.25, 4.0]."
+      required: true
+    - name: output_path
+      type: string
+      description: "Destination MP4. Defaults to '<video>.<speed>x.<ext>' next to the source."
+      required: false
+      default: ""
+    - name: preserve_pitch
+      type: boolean
+      description: "If true, apply `atempo` to the audio so voices keep their natural pitch. If false, use `asetrate` — the audio pitches up/down like a tape deck. Pitch preservation is usually what you want; disable it only for chipmunk / doom-demon effects."
+      required: false
+      default: true
+    - name: drop_audio
+      type: boolean
+      description: "Strip the audio track entirely. Useful for extreme speed factors where pitch preservation artefacts become audible."
+      required: false
+      default: false
+
+  output:
+    type: object
+    description: "Render summary: output_path, input_duration_s, output_duration_s, speed_factor, preserve_pitch, audio_dropped."
+
+  security:
+    sandbox_level: none
+    network_access: false
+    file_access: read-write
+
+  timeout_s: 900.0
+
+  executor:
+    type: python
+    code: |
+      import shutil
+      import subprocess
+      from pathlib import Path
+
+      def _which(cmd):
+          p = shutil.which(cmd)
+          if not p:
+              raise RuntimeError(f"'{cmd}' not found on PATH. Install ffmpeg (brew/apt).")
+          return p
+
+      def _probe_duration(path):
+          ffprobe = _which("ffprobe")
+          r = subprocess.run(
+              [ffprobe, "-v", "error", "-show_entries", "format=duration",
+               "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+              check=True, capture_output=True, text=True, timeout=30,
+          )
+          return float(r.stdout.strip())
+
+      def _has_audio(path):
+          ffprobe = _which("ffprobe")
+          r = subprocess.run(
+              [ffprobe, "-v", "error", "-select_streams", "a",
+               "-show_entries", "stream=codec_type",
+               "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+              check=True, capture_output=True, text=True, timeout=30,
+          )
+          return "audio" in r.stdout
+
+      def _probe_audio_rate(path):
+          ffprobe = _which("ffprobe")
+          r = subprocess.run(
+              [ffprobe, "-v", "error", "-select_streams", "a:0",
+               "-show_entries", "stream=sample_rate",
+               "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+              check=True, capture_output=True, text=True, timeout=30,
+          )
+          try:
+              return int(r.stdout.strip())
+          except (TypeError, ValueError):
+              return 48000
+
+      def _atempo_chain(factor):
+          """Decompose a speed factor into an atempo filter chain.
+
+          atempo only accepts values in [0.5, 2.0] natively. For anything outside
+          that range we chain multiple atempos whose product equals the target.
+          """
+          parts = []
+          remaining = float(factor)
+          while remaining > 2.0 + 1e-6:
+              parts.append("atempo=2.0")
+              remaining /= 2.0
+          while remaining < 0.5 - 1e-6:
+              parts.append("atempo=0.5")
+              remaining *= 2.0
+          if abs(remaining - 1.0) > 1e-4:
+              parts.append(f"atempo={remaining:.6f}")
+          return ",".join(parts) if parts else "atempo=1.0"
+
+      video_path = Path(str(input.get("video_path") or "")).expanduser().resolve()
+      if not video_path.is_file():
+          raise FileNotFoundError(f"video_path not found: {video_path}")
+
+      speed = float(input.get("speed_factor") or 0.0)
+      if not 0.25 <= speed <= 4.0:
+          raise ValueError(f"speed_factor must be in [0.25, 4.0] (got {speed}).")
+      if abs(speed - 1.0) < 1e-4:
+          raise ValueError("speed_factor 1.0 is a no-op — use `cp` or pass a value != 1.0.")
+
+      preserve_pitch = bool(input.get("preserve_pitch", True))
+      drop_audio = bool(input.get("drop_audio", False))
+
+      requested_out = (input.get("output_path") or "").strip()
+      if requested_out:
+          output_path = Path(requested_out).expanduser().resolve()
+          output_path.parent.mkdir(parents=True, exist_ok=True)
+      else:
+          stem = video_path.stem
+          ext = video_path.suffix or ".mp4"
+          tag = f"{speed:.2f}".rstrip("0").rstrip(".")
+          output_path = video_path.with_name(f"{stem}.{tag}x{ext}")
+      if output_path.suffix.lower() != ".mp4":
+          output_path = output_path.with_suffix(".mp4")
+
+      in_duration = _probe_duration(video_path)
+
+      # Video filter: setpts with 1/speed multiplier.
+      video_filter = f"[0:v]setpts={1.0 / speed:.6f}*PTS[vout]"
+
+      has_audio = _has_audio(video_path) and not drop_audio
+      if has_audio:
+          if preserve_pitch:
+              chain = _atempo_chain(speed)
+              audio_filter = f"[0:a]{chain}[aout]"
+          else:
+              rate = _probe_audio_rate(video_path)
+              # Pitch-shifting via asetrate; aresample restores a canonical rate
+              # so downstream players don't need to negotiate unusual sample rates.
+              audio_filter = (
+                  f"[0:a]asetrate={int(rate * speed)},aresample={rate},asetpts=PTS-STARTPTS[aout]"
+              )
+          filter_complex = ";".join([video_filter, audio_filter])
+      else:
+          filter_complex = video_filter
+
+      ffmpeg = _which("ffmpeg")
+      cmd = [
+          ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+          "-i", str(video_path),
+          "-filter_complex", filter_complex,
+          "-map", "[vout]",
+      ]
+      if has_audio:
+          cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
+      cmd += [
+          "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+          "-pix_fmt", "yuv420p",
+          "-movflags", "+faststart",
+          str(output_path),
+      ]
+      subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=1800)
+
+      out_duration = _probe_duration(output_path)
+
+      result = {
+          "output_path": str(output_path),
+          "input_duration_s": round(in_duration, 3),
+          "output_duration_s": round(out_duration, 3),
+          "speed_factor": speed,
+          "preserve_pitch": preserve_pitch and has_audio,
+          "audio_dropped": drop_audio or not _has_audio(video_path),
+      }
